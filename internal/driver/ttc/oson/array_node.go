@@ -77,7 +77,7 @@ type arrayNode struct {
 //
 // Errors:
 //   - malformed child-count or child-offset layout.
-func newArrayNodeAt(buf *osonBuffer, header *osonHeader, arrayNodeOffset int, opcode drvCommon.UB1, parent *nodeBase) (*arrayNode, error) {
+func newArrayNodeAt(buf *drvCommon.ReadBuffer, header *osonHeader, arrayNodeOffset int, opcode drvCommon.UB1, parent *nodeBase) (*arrayNode, error) {
 	// The low opcode bits 0x04 (unsorted FIDs), 0x02 (shared FIDs), and
 	// 0x01 (overflow body) only describe object field-ID storage, so an
 	// array opcode carrying any of them marks the document as malformed.

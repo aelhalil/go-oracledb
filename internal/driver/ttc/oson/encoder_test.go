@@ -334,11 +334,11 @@ func TestEncodeLargeContainerOffsets(t *testing.T) {
 		t.Fatalf("Encode() error = %v", err)
 	}
 	buf := newOsonBuffer(doc)
-	header, err := newOsonHeader(buf)
+	_, err = newOsonHeader(buf)
 	if err != nil {
 		t.Fatalf("newOsonHeader() error = %v", err)
 	}
-	opcode, err := buf.readUB1At(header.treeSegmentOffset())
+	opcode, err := buf.ReadUB1()
 	if err != nil {
 		t.Fatalf("read root opcode error = %v", err)
 	}
@@ -435,11 +435,12 @@ func TestEncodeRejectsOversizedDocument(t *testing.T) {
 // encodedRootOpcode returns the root node opcode in an encoded OSON document.
 func encodedRootOpcode(t *testing.T, doc drvCommon.B1Array) drvCommon.UB1 {
 	t.Helper()
-	header, err := newOsonHeader(newOsonBuffer(doc))
+	buf := newOsonBuffer(doc)
+	_, err := newOsonHeader(buf)
 	if err != nil {
 		t.Fatalf("newOsonHeader() error = %v", err)
 	}
-	opcode, err := newOsonBuffer(doc).readUB1At(header.treeSegmentOffset())
+	opcode, err := buf.ReadUB1()
 	if err != nil {
 		t.Fatalf("read root opcode error = %v", err)
 	}

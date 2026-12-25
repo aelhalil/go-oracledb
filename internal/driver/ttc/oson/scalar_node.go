@@ -98,7 +98,7 @@ func (scalar *scalarNode) Kind() drvCommon.Kind {
 //
 // Errors:
 //   - none; Value validates the scalar opcode and payload.
-func newScalarNodeAt(buf *osonBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) *scalarNode {
+func newScalarNodeAt(buf *drvCommon.ReadBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) *scalarNode {
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("newScalarNodeAt: parsed", "offset", offset, "opcode", opcode)
 	}
@@ -201,6 +201,9 @@ func (scalar *scalarNode) Value(opts drvCommon.JSONConversionOptions) (any, erro
 	value, err := _decodeScalarValue(scalar, opts)
 	if err != nil {
 		common.Odl.Debug("scalarNode.Value: failed", "error", err, "offset", scalar.offset, "opcode", scalar.opcode)
+		if bufferErr, ok := err.(oracleErrors.SQLError); ok && bufferErr.ErrorCode() == string(oracleErrors.InvalidBufferOperation) {
+			return nil, common.NewOracleError(oracleErrors.InternalError, err)
+		}
 		return nil, err
 	}
 
@@ -229,6 +232,9 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 	offset := scalar.offset
 	opcode := scalar.opcode
 	buf := scalar.buf
+	if err := buf.Seek(offset + osonUB1Size); err != nil {
+		return nil, common.NewOracleError(oracleErrors.InternalError, err)
+	}
 
 	switch {
 	case opcode == osonOpNull:
@@ -242,7 +248,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Short strings encode the byte length in the opcode.
 	case isShortStringOpcode(opcode):
-		raw, err := buf.readSliceAt(offset+osonUB1Size, int(opcode))
+		raw, err := buf.ReadBytes(int(opcode))
 		if err != nil {
 			return nil, err
 		}
@@ -264,7 +270,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 			common.Odl.Debug("decodeScalarValue: failed", "reason", details, "offset", offset, "opcode", opcode)
 			return nil, common.NewOracleError(oracleErrors.InternalError, nil)
 		}
-		raw, err := buf.readSliceAt(offset+osonUB1Size, payloadLen)
+		raw, err := buf.ReadBytes(payloadLen)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +293,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 			common.Odl.Debug("decodeScalarValue: failed", "reason", details, "offset", offset, "opcode", opcode, "payloadLength", payloadLen, "maxPayloadLength", _compactSigned64MaxPayloadLen)
 			return nil, common.NewOracleError(oracleErrors.InternalError, nil)
 		}
-		raw, err := buf.readSliceAt(offset+osonUB1Size, payloadLen)
+		raw, err := buf.ReadBytes(payloadLen)
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +308,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 	// Compact NUMBER stores the payload width in the opcode.
 	case isCompactOracleNumberOpcode(opcode):
 		payloadLen := int(opcode&_compactNumberLengthMask) + _compactNumberLengthBias
-		raw, err := buf.readSliceAt(offset+osonUB1Size, payloadLen)
+		raw, err := buf.ReadBytes(payloadLen)
 		if err != nil {
 			return nil, err
 		}
@@ -317,7 +323,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 	// Compact decimal stores the payload width in the opcode.
 	case isCompactDecimalOpcode(opcode):
 		payloadLen := int(opcode&_compactNumberLengthMask) + _compactNumberLengthBias
-		raw, err := buf.readSliceAt(offset+osonUB1Size, payloadLen)
+		raw, err := buf.ReadBytes(payloadLen)
 		if err != nil {
 			return nil, err
 		}
@@ -331,11 +337,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// String UB1 uses a 1-byte length prefix.
 	case opcode == osonOpStringUB1:
-		length, err := buf.readUB1At(offset + osonUB1Size)
+		length, err := buf.ReadUB1()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonUB2Size, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -349,11 +355,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// String UB2 uses a 2-byte length prefix.
 	case opcode == osonOpStringUB2:
-		length, err := buf.readUB2At(offset + osonUB1Size)
+		length, err := buf.ReadUB2()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonScalarHeaderSizeUB2, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -367,11 +373,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// String UB4 uses a 4-byte length prefix.
 	case opcode == osonOpStringUB4:
-		length, err := buf.readUB4At(offset + osonUB1Size)
+		length, err := buf.ReadUB4()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonScalarHeaderSizeUB4, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -385,11 +391,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Oracle NUMBER and DECIMAL use a 1-byte length prefix.
 	case opcode == osonOpOracleNumber || opcode == osonOpOracleDecimal:
-		length, err := buf.readUB1At(offset + osonUB1Size)
+		length, err := buf.ReadUB1()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonUB2Size, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -403,11 +409,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// String number stores decimal text bytes.
 	case opcode == osonOpStringNumber:
-		length, err := buf.readUB1At(offset + osonUB1Size)
+		length, err := buf.ReadUB1()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonUB2Size, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -421,7 +427,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Binary float uses a fixed 4-byte payload.
 	case opcode == osonOpBinaryFloat:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, osonBinaryFloatPayloadSize)
+		raw, err := buf.ReadBytes(osonBinaryFloatPayloadSize)
 		if err != nil {
 			return nil, err
 		}
@@ -447,7 +453,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Binary double uses a fixed 8-byte payload.
 	case opcode == osonOpBinaryDouble:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, osonBinaryDoublePayloadSize)
+		raw, err := buf.ReadBytes(osonBinaryDoublePayloadSize)
 		if err != nil {
 			return nil, err
 		}
@@ -472,7 +478,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// DATE uses the fixed 7-byte Oracle DATE layout.
 	case opcode == osonOpDate:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, osonDatePayloadSize)
+		raw, err := buf.ReadBytes(osonDatePayloadSize)
 		if err != nil {
 			return nil, err
 		}
@@ -491,7 +497,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 		if opcode == osonOpTimestamp7 {
 			payloadLen = osonTimestamp7PayloadSize
 		}
-		raw, err := buf.readSliceAt(offset+osonUB1Size, payloadLen)
+		raw, err := buf.ReadBytes(payloadLen)
 		if err != nil {
 			return nil, err
 		}
@@ -505,7 +511,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// TIMESTAMP WITH TIME ZONE uses a fixed payload.
 	case opcode == osonOpTimestampTZ:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, int(converters.MaxTimeStampLength))
+		raw, err := buf.ReadBytes(int(converters.MaxTimeStampLength))
 		if err != nil {
 			return nil, err
 		}
@@ -519,7 +525,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// INTERVAL YEAR TO MONTH uses a fixed payload.
 	case opcode == osonOpIntervalYM:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, osonIntervalYMPayloadSize)
+		raw, err := buf.ReadBytes(osonIntervalYMPayloadSize)
 		if err != nil {
 			return nil, err
 		}
@@ -533,7 +539,7 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// INTERVAL DAY TO SECOND uses a fixed payload.
 	case opcode == osonOpIntervalDS:
-		raw, err := buf.readSliceAt(offset+osonUB1Size, osonIntervalDSPayloadSize)
+		raw, err := buf.ReadBytes(osonIntervalDSPayloadSize)
 		if err != nil {
 			return nil, err
 		}
@@ -547,11 +553,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// ID uses a UB1 length with a bounded payload.
 	case opcode == osonOpID:
-		length, err := buf.readUB1At(offset + osonUB1Size)
+		length, err := buf.ReadUB1()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonUB2Size, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -565,11 +571,11 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Binary UB2 uses a 2-byte length prefix.
 	case opcode == osonOpBinaryUB2:
-		length, err := buf.readUB2At(offset + osonUB1Size)
+		length, err := buf.ReadUB2()
 		if err != nil {
 			return nil, err
 		}
-		raw, err := buf.readSliceAt(offset+osonScalarHeaderSizeUB2, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}
@@ -583,12 +589,12 @@ func _decodeScalarValue(scalar *scalarNode, opts drvCommon.JSONConversionOptions
 
 	// Binary UB4 uses a 4-byte length prefix.
 	case opcode == osonOpBinaryUB4:
-		length, err := buf.readUB4At(offset + osonUB1Size)
+		length, err := buf.ReadUB4()
 		if err != nil {
 			return nil, err
 		}
 
-		raw, err := buf.readSliceAt(offset+osonScalarHeaderSizeUB4, int(length))
+		raw, err := buf.ReadBytes(int(length))
 		if err != nil {
 			return nil, err
 		}

@@ -60,14 +60,12 @@ func TestMain(m *testing.M) {
 }
 
 var testCases = []oracleTest.CategorizedTestCase{
-	// Check the bounded, big-endian reads used by the OSON parser.
-	{Name: "TestBufferReadsAndBounds", Categories: "unitary", Fn: TestBufferReadsAndBounds},
-
 	// Parse document headers, selected field widths, and header update metadata.
 	{Name: "TestParseRecognizesOSON", Categories: "unitary", Fn: TestParseRecognizesOSON},
 	{Name: "TestHeaderUsesFlagSelectedWidths", Categories: "unitary", Fn: TestHeaderUsesFlagSelectedWidths},
 	{Name: "TestParseRejectsMalformedHeaders", Categories: "unitary", Fn: TestParseRejectsMalformedHeaders},
 	{Name: "TestHeaderRejectsInvalidUpdateMetadata", Categories: "unitary", Fn: TestHeaderRejectsInvalidUpdateMetadata},
+	{Name: "TestHeaderWrapsTruncatedUpdateHeader", Categories: "unitary", Fn: TestHeaderWrapsTruncatedUpdateHeader},
 	{Name: "TestHeaderRejectsUpdateCaps", Categories: "unitary", Fn: TestHeaderRejectsUpdateCaps},
 	{Name: "TestHeaderRejectsOutOfRangeUpdateMappings", Categories: "unitary", Fn: TestHeaderRejectsOutOfRangeUpdateMappings},
 	{Name: "TestHeaderRejectsMalformedDictionaryHeap", Categories: "unitary", Fn: TestHeaderRejectsMalformedDictionaryHeap},

@@ -80,7 +80,7 @@ type objectNode struct {
 //
 // Errors:
 //   - malformed object layout, field IDs, or child offsets.
-func newObjectNodeAt(buf *osonBuffer, header *osonHeader, offset int, opcode drvCommon.UB1, parent *nodeBase) (*objectNode, error) {
+func newObjectNodeAt(buf *drvCommon.ReadBuffer, header *osonHeader, offset int, opcode drvCommon.UB1, parent *nodeBase) (*objectNode, error) {
 	memberCount, fieldIDArrayStart, childOffsetArrayStart, err := readObjectLayout(buf, header, offset, opcode)
 	if err != nil {
 		common.Odl.Debug("newObjectNodeAt: failed", "error", err, "offset", offset, "opcode", opcode)
@@ -149,29 +149,31 @@ func newObjectNodeAt(buf *osonBuffer, header *osonHeader, offset int, opcode drv
 //
 // Errors:
 //   - buffer-read failure.
-func readFieldIDEntriesAt(buf *osonBuffer, header *osonHeader, start, count int) ([]int, error) {
+func readFieldIDEntriesAt(buf *drvCommon.ReadBuffer, header *osonHeader, start, count int) ([]int, error) {
 	size := header.numFieldIDBytes()
 	if err := ensureNodeTableRange(buf, start, count, size, "readFieldIDEntriesAt"); err != nil {
 		return nil, err
 	}
 	entries := make([]int, count)
+	if err := buf.Seek(start); err != nil {
+		return nil, err
+	}
 	for i := 0; i < count; i++ {
-		entryOffset := start + (i * size)
 		switch size {
 		case osonUB1Size:
-			val, err := buf.readUB1At(entryOffset)
+			val, err := buf.ReadUB1()
 			if err != nil {
 				return nil, err
 			}
 			entries[i] = int(val)
 		case osonUB2Size:
-			val, err := buf.readUB2At(entryOffset)
+			val, err := buf.ReadUB2()
 			if err != nil {
 				return nil, err
 			}
 			entries[i] = int(val)
 		default: // numFieldIDBytes returns only UB1, UB2, or UB4.
-			val, err := buf.readUB4At(entryOffset)
+			val, err := buf.ReadUB4()
 			if err != nil {
 				return nil, err
 			}
@@ -231,7 +233,7 @@ func readFieldIDEntriesAt(buf *osonBuffer, header *osonHeader, start, count int)
 //   - malformed direct or delegated object layout
 //   - bad delegate reference
 //   - buffer-read failure
-func readObjectLayout(buf *osonBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) (count, fidArrayStart, childArrayStart int, err error) {
+func readObjectLayout(buf *drvCommon.ReadBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) (count, fidArrayStart, childArrayStart int, err error) {
 	if opcode&osonOpChildSizeBits != osonOpChildDelegateForm {
 		// Direct object layout:
 		//   [opcode][count][field ids][child offsets][children...]
@@ -262,13 +264,19 @@ func readObjectLayout(buf *osonBuffer, header *osonHeader, offset int, opcode dr
 
 	var delegateOffset int
 	if delegateWidth == osonUB2Size {
-		val, readErr := buf.readUB2At(offset + osonUB1Size)
+		if err := buf.Seek(offset + osonUB1Size); err != nil {
+			return 0, 0, 0, err
+		}
+		val, readErr := buf.ReadUB2()
 		if readErr != nil {
 			return 0, 0, 0, readErr
 		}
 		delegateOffset = primaryTreeStart + int(val)
 	} else {
-		val, readErr := buf.readUB4At(offset + osonUB1Size)
+		if err := buf.Seek(offset + osonUB1Size); err != nil {
+			return 0, 0, 0, err
+		}
+		val, readErr := buf.ReadUB4()
 		if readErr != nil {
 			return 0, 0, 0, readErr
 		}
@@ -276,7 +284,10 @@ func readObjectLayout(buf *osonBuffer, header *osonHeader, offset int, opcode dr
 		delegateOffset = primaryTreeStart + int(val)
 	}
 
-	delegateOpcode, readErr := buf.readUB1At(delegateOffset)
+	if err := buf.Seek(delegateOffset); err != nil {
+		return 0, 0, 0, err
+	}
+	delegateOpcode, readErr := buf.ReadUB1()
 	if readErr != nil {
 		return 0, 0, 0, readErr
 	}

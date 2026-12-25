@@ -141,10 +141,13 @@ type osonHeader struct {
 // Errors:
 //   - Returns an internal error when the document is truncated, malformed,
 //     unsupported, or contains an invalid dictionary or tree segment.
-func newOsonHeader(buffer *osonBuffer) (*osonHeader, error) {
+func newOsonHeader(buffer *drvCommon.ReadBuffer) (*osonHeader, error) {
 
 	header := &osonHeader{}
 	if err := header.initialize(buffer); err != nil {
+		if bufferErr, ok := err.(oracleErrors.SQLError); ok && bufferErr.ErrorCode() == string(oracleErrors.InvalidBufferOperation) {
+			return nil, common.NewOracleError(oracleErrors.InternalError, err)
+		}
 		return nil, err
 	}
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
@@ -166,7 +169,7 @@ func newOsonHeader(buffer *osonBuffer) (*osonHeader, error) {
 // Errors:
 //   - Returns an internal error for an invalid OSON header,
 //     dictionary, tree segment, or optional update-header tail.
-func (h *osonHeader) initialize(buf *osonBuffer) error {
+func (h *osonHeader) initialize(buf *drvCommon.ReadBuffer) error {
 	// parse the fixed header first so dictionary sizes and counts are known.
 	layout, err := h.readHeader(buf)
 	if err != nil {
@@ -176,7 +179,7 @@ func (h *osonHeader) initialize(buf *osonBuffer) error {
 	// For scalar payloads the tree starts immediately after the fixed header.
 	// For object/array payloads the dictionary readers advance the buffer and
 	// overwrite this value with the post-dictionary tree start.
-	h.treeSegmentStartOffset = buf.position()
+	h.treeSegmentStartOffset = buf.Position()
 
 	if !h.isScalar() {
 		// decode the <=255-byte key dictionary first
@@ -201,13 +204,12 @@ func (h *osonHeader) initialize(buf *osonBuffer) error {
 		}
 	}
 
-	if err := buf.ensureRange(h.treeSegmentStartOffset, int(h.treeSegmentByteLength), "osonHeader.initialize"); err != nil {
+	if h.treeSegmentStartOffset > buf.Size() || int(h.treeSegmentByteLength) > buf.Size()-h.treeSegmentStartOffset {
 		common.Odl.Debug("osonHeader.initialize: failed",
-			"error", err,
 			"treeOffset", h.treeSegmentStartOffset,
 			"treeBytes", h.treeSegmentByteLength,
-			"documentBytes", buf.size())
-		return err
+			"documentBytes", buf.Size())
+		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
 	// some OSON documents carry an update header, overflow-address mapping, and an
@@ -217,7 +219,7 @@ func (h *osonHeader) initialize(buf *osonBuffer) error {
 	}
 
 	// consumers expect to start decoding from the main tree segment
-	if err := buf.setPosition(h.treeSegmentStartOffset); err != nil {
+	if err := buf.Seek(h.treeSegmentStartOffset); err != nil {
 		common.Odl.Debug("osonHeader.initialize: failed", "error", err, "treeOffset", h.treeSegmentStartOffset)
 		return err
 	}
@@ -239,14 +241,14 @@ func (h *osonHeader) initialize(buf *osonBuffer) error {
 // Errors:
 //   - Returns an internal error when an update header, mapping segment, or
 //     extended tree segment is truncated or structurally inconsistent.
-func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
+func (h *osonHeader) readOptionalUpdateHeader(buf *drvCommon.ReadBuffer) error {
 	// some OSON documents append partial-update metadata after the primary tree:
 	//   [update header][overflow mapping segment][extended tree segment]
 	//
 	// Ordinary documents stop exactly at the end of the primary tree segment, so the
 	// absence of trailing bytes simply means "no update metadata present".
 	updateHeaderOffset := h.treeSegmentStartOffset + int(h.treeSegmentByteLength)
-	if updateHeaderOffset >= buf.size() {
+	if updateHeaderOffset >= buf.Size() {
 		return nil
 	}
 	if h.formatVersion != 2 && h.formatVersion != 4 {
@@ -255,33 +257,33 @@ func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
 		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
-	if err := buf.setPosition(updateHeaderOffset); err != nil {
+	if err := buf.Seek(updateHeaderOffset); err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "updateOffset", updateHeaderOffset)
 		return err
 	}
 
-	flags, err := buf.readUB2()
+	flags, err := buf.ReadUB2()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err)
 		return err
 	}
-	numMappings, err := buf.readUB2()
+	numMappings, err := buf.ReadUB2()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err)
 		return err
 	}
 
-	reserved, err := buf.readUB4()
+	reserved, err := buf.ReadUB4()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err)
 		return err
 	}
-	mappingSegmentSize, err := buf.readUB4()
+	mappingSegmentSize, err := buf.ReadUB4()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err)
 		return err
 	}
-	extendedTreeSize, err := buf.readUB4()
+	extendedTreeSize, err := buf.ReadUB4()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err)
 		return err
@@ -304,10 +306,10 @@ func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
 		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
-	mappingOffset := buf.position()
-	if err := buf.ensureRange(mappingOffset, mappingBytes, "osonHeader.readOptionalUpdateHeader"); err != nil {
-		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "mappingOffset", mappingOffset, "mappingBytes", mappingBytes)
-		return err
+	mappingOffset := buf.Position()
+	if mappingOffset > buf.Size() || mappingBytes > buf.Size()-mappingOffset {
+		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "mappingOffset", mappingOffset, "mappingBytes", mappingBytes)
+		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
 	h.updateHeaderFlags = flags
@@ -315,12 +317,12 @@ func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
 	// of entries. The extended tree therefore starts after the full declared
 	// mapping-segment byte size, not immediately after the last parsed entry.
 	h.extendedTreeSegmentStartOffset = mappingOffset + mappingBytes
-	if err := buf.ensureRange(h.extendedTreeSegmentStartOffset, extendedBytes, "osonHeader.readOptionalUpdateHeader"); err != nil {
-		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "extendedTreeOffset", h.extendedTreeSegmentStartOffset, "extendedTreeBytes", extendedBytes)
-		return err
+	if h.extendedTreeSegmentStartOffset > buf.Size() || extendedBytes > buf.Size()-h.extendedTreeSegmentStartOffset {
+		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "extendedTreeOffset", h.extendedTreeSegmentStartOffset, "extendedTreeBytes", extendedBytes)
+		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
-	if h.extendedTreeSegmentStartOffset+extendedBytes != buf.size() {
-		details := fmt.Sprintf("extended tree ends at byte %d but OSON document size is %d", h.extendedTreeSegmentStartOffset+extendedBytes, buf.size())
+	if h.extendedTreeSegmentStartOffset+extendedBytes != buf.Size() {
+		details := fmt.Sprintf("extended tree ends at byte %d but OSON document size is %d", h.extendedTreeSegmentStartOffset+extendedBytes, buf.Size())
 		common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "reason", details)
 		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
@@ -339,12 +341,12 @@ func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
 	h.forwardingAddresses = make(map[int]int, int(numMappings))
 	for i := 0; i < int(numMappings); i++ {
 		if h.isSetUpdate(osonFlagUpdateOverflowSegmentUB2Mask) {
-			from, err := buf.readUB2()
+			from, err := buf.ReadUB2()
 			if err != nil {
 				common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "index", i, "width", osonUB2Size)
 				return err
 			}
-			to, err := buf.readUB2()
+			to, err := buf.ReadUB2()
 			if err != nil {
 				common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "index", i, "width", osonUB2Size)
 				return err
@@ -357,12 +359,12 @@ func (h *osonHeader) readOptionalUpdateHeader(buf *osonBuffer) error {
 
 		// Wider update headers store the same mapping in UB4 form so large trees
 		// can still redirect nodes into the extended tree segment.
-		from, err := buf.readUB4()
+		from, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "index", i, "width", osonUB4Size)
 			return err
 		}
-		to, err := buf.readUB4()
+		to, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readOptionalUpdateHeader: failed", "error", err, "index", i, "width", osonUB4Size)
 			return err
@@ -405,6 +407,11 @@ func (h *osonHeader) addForwardingAddress(from, to, extendedTreeSize int) error 
 	return nil
 }
 
+// newOsonBuffer creates a big-endian common reader for one OSON document.
+func newOsonBuffer(data drvCommon.B1Array) *drvCommon.ReadBuffer {
+	return drvCommon.NewReadBuffer(data, drvCommon.BIG_ENDIAN)
+}
+
 // readHeader decodes only the fixed-width and flag-controlled header prefix.
 //
 // Parameters:
@@ -415,17 +422,17 @@ func (h *osonHeader) addForwardingAddress(from, to, extendedTreeSize int) error 
 //
 // Errors:
 //   - Returns an internal error for truncated, malformed, or unsupported headers.
-func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error) {
+func (h *osonHeader) readHeader(buf *drvCommon.ReadBuffer) (_parsedDictionaryLayout, error) {
 	layout := _parsedDictionaryLayout{}
 
-	if buf.remaining() < osonHeaderMinSize {
-		details := fmt.Sprintf("truncated OSON header, expected at least %d bytes, have %d", osonHeaderMinSize, buf.remaining())
-		common.Odl.Debug("osonHeader.readHeader: failed", "reason", details, "remainingBytes", buf.remaining())
+	if (buf.Size() - buf.Position()) < osonHeaderMinSize {
+		details := fmt.Sprintf("truncated OSON header, expected at least %d bytes, have %d", osonHeaderMinSize, (buf.Size() - buf.Position()))
+		common.Odl.Debug("osonHeader.readHeader: failed", "reason", details, "remainingBytes", (buf.Size() - buf.Position()))
 		return layout, common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
 	// Read and validate the fixed OSON magic/version word.
-	magicAndVersion, err := buf.readUB4()
+	magicAndVersion, err := buf.ReadUB4()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 		return layout, err
@@ -446,7 +453,7 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 		return layout, common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
-	if h.flags, err = buf.readUB2(); err != nil {
+	if h.flags, err = buf.ReadUB2(); err != nil {
 		common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 		return layout, err
 	}
@@ -464,29 +471,30 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 			return layout, err
 		}
 		h.treeSegmentByteLength = size
-		if err := buf.ensureAvailable(int(size)); err != nil {
-			return layout, err
+		if int(size) > buf.Size()-buf.Position() {
+			common.Odl.Debug("osonHeader.readHeader: failed", "treeBytes", size, "remainingBytes", buf.Size()-buf.Position())
+			return layout, common.NewOracleError(oracleErrors.InternalError, nil)
 		}
 		return layout, nil
 	}
 
 	switch {
 	case h.isSet(osonFlagDistinctFieldCountUB4Mask):
-		val, err := buf.readUB4()
+		val, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
 		}
 		layout.primaryCount = uint(val)
 	case h.isSet(osonFlagDistinctFieldCountUB2Mask):
-		val, err := buf.readUB2()
+		val, err := buf.ReadUB2()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
 		}
 		layout.primaryCount = uint(val)
 	default:
-		val, err := buf.readUB1()
+		val, err := buf.ReadUB1()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
@@ -497,14 +505,14 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 	// The primary dictionary heap stores the actual field-name bytes. The flag
 	// decides whether its total size is encoded in 2 or 4 bytes.
 	if h.isSet(osonFlagFieldHeapSizeUB4Mask) {
-		val, err := buf.readUB4()
+		val, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
 		}
 		layout.primaryHeapSize = uint(val)
 	} else {
-		val, err := buf.readUB2()
+		val, err := buf.ReadUB2()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
@@ -516,7 +524,7 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 	// Its counts and heap sizes are always encoded as UB4 values.
 	if h.formatVersion >= 3 {
 		// The secondary flag word controls only the long-key dictionary layout.
-		if h.secondaryFlags, err = buf.readUB2(); err != nil {
+		if h.secondaryFlags, err = buf.ReadUB2(); err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
 		}
@@ -525,13 +533,13 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 			common.Odl.Debug("osonHeader.readHeader: failed", "reason", details, "flags", h.secondaryFlags)
 			return layout, common.NewOracleError(oracleErrors.InternalError, nil)
 		}
-		val, err := buf.readUB4()
+		val, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
 		}
 		layout.secondaryCount = uint(val)
-		val, err = buf.readUB4()
+		val, err = buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 			return layout, err
@@ -548,7 +556,7 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 	h.treeSegmentByteLength = size
 
 	// Non-scalar documents store a tiny-node statistic after the tree size.
-	if h.tinyNodeStatCount, err = buf.readUB2(); err != nil {
+	if h.tinyNodeStatCount, err = buf.ReadUB2(); err != nil {
 		common.Odl.Debug("osonHeader.readHeader: failed", "error", err)
 		return layout, err
 	}
@@ -566,9 +574,9 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 		uint64(layout.primaryHeapSize) +
 		uint64(layout.secondaryCount)*uint64(osonSecondaryDictHashIDSizeUB2+secondaryOffsetSize) +
 		uint64(layout.secondaryHeapSize) + uint64(h.treeSegmentByteLength)
-	if requiredBytes > uint64(buf.remaining()) {
+	if requiredBytes > uint64((buf.Size() - buf.Position())) {
 		common.Odl.Debug("osonHeader.readHeader: failed", "reason", "declared layout exceeds available bytes",
-			"requiredBytes", requiredBytes, "remainingBytes", buf.remaining(),
+			"requiredBytes", requiredBytes, "remainingBytes", (buf.Size() - buf.Position()),
 			"primaryCount", layout.primaryCount, "secondaryCount", layout.secondaryCount,
 			"primaryHeapSize", layout.primaryHeapSize, "secondaryHeapSize", layout.secondaryHeapSize,
 			"treeSegmentSize", h.treeSegmentByteLength)
@@ -596,17 +604,17 @@ func (h *osonHeader) readHeader(buf *osonBuffer) (_parsedDictionaryLayout, error
 //
 // Errors:
 //   - Returns an internal error if the selected UB2 or UB4 size field is truncated.
-func (h *osonHeader) readTreeSegmentSize(buf *osonBuffer) (uint, error) {
+func (h *osonHeader) readTreeSegmentSize(buf *drvCommon.ReadBuffer) (uint, error) {
 	// Tree size width is selected by a primary header flag.
 	if h.isSet(osonFlagTreeSegmentSizeUB4Mask) {
-		val, err := buf.readUB4()
+		val, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readTreeSegmentSize: failed", "error", err, "width", osonUB4Size)
 			return 0, err
 		}
 		return uint(val), nil
 	}
-	val, err := buf.readUB2()
+	val, err := buf.ReadUB2()
 	if err != nil {
 		common.Odl.Debug("osonHeader.readTreeSegmentSize: failed", "error", err, "width", osonUB2Size)
 		return 0, err
@@ -627,7 +635,7 @@ func (h *osonHeader) readTreeSegmentSize(buf *osonBuffer) (uint, error) {
 //
 // Errors:
 //   - Returns an internal error for truncated arrays, invalid offsets, or malformed heap entries.
-func (h *osonHeader) readPrimaryDictionary(buf *osonBuffer, layout _parsedDictionaryLayout) error {
+func (h *osonHeader) readPrimaryDictionary(buf *drvCommon.ReadBuffer, layout _parsedDictionaryLayout) error {
 	count := int(layout.primaryCount)
 
 	hashIDs, err := h.readPrimaryHashes(buf, count)
@@ -642,13 +650,13 @@ func (h *osonHeader) readPrimaryDictionary(buf *osonBuffer, layout _parsedDictio
 
 	// The heap contains length-prefixed UTF-8 names packed back-to-back.
 	heapSize := int(layout.primaryHeapSize)
-	heap, err := buf.readSlice(heapSize)
+	heap, err := buf.ReadBytes(heapSize)
 	if err != nil {
 		common.Odl.Debug("osonHeader.readPrimaryDictionary: failed", "error", err, "heapBytes", heapSize)
 		return err
 	}
 
-	treeOffset := buf.position()
+	treeOffset := buf.Position()
 
 	// each primary-dictionary heap entry is encoded as:
 	//   1 byte length
@@ -710,7 +718,7 @@ func (h *osonHeader) readPrimaryDictionary(buf *osonBuffer, layout _parsedDictio
 // Errors:
 //   - Returns an internal error for truncated arrays,
 //     invalid offsets, or malformed long-key heap entries.
-func (h *osonHeader) readSecondaryDictionary(buf *osonBuffer, layout _parsedDictionaryLayout) error {
+func (h *osonHeader) readSecondaryDictionary(buf *drvCommon.ReadBuffer, layout _parsedDictionaryLayout) error {
 	count := int(layout.secondaryCount)
 
 	hashIDs, err := h.readSecondaryHashes(buf, count)
@@ -725,13 +733,13 @@ func (h *osonHeader) readSecondaryDictionary(buf *osonBuffer, layout _parsedDict
 
 	// The secondary heap is also packed, but each name uses a UB2 length prefix.
 	heapSize := int(layout.secondaryHeapSize)
-	heap, err := buf.readSlice(heapSize)
+	heap, err := buf.ReadBytes(heapSize)
 	if err != nil {
 		common.Odl.Debug("osonHeader.readSecondaryDictionary: failed", "error", err, "heapBytes", heapSize)
 		return err
 	}
 
-	treeOffset := buf.position()
+	treeOffset := buf.Position()
 
 	// each secondary-dictionary heap entry is encoded as:
 	//   2 byte big-endian length
@@ -784,11 +792,11 @@ func (h *osonHeader) readSecondaryDictionary(buf *osonBuffer, layout _parsedDict
 //
 // Errors:
 //   - Returns an internal error if the hash array is truncated.
-func (h *osonHeader) readPrimaryHashes(buf *osonBuffer, count int) ([]uint32, error) {
+func (h *osonHeader) readPrimaryHashes(buf *drvCommon.ReadBuffer, count int) ([]uint32, error) {
 	hashIDs := make([]uint32, count)
 	for i := range count {
 		// Preserve the compact on-wire UB1 values as uint32 for uniform searches.
-		val, err := buf.readUB1()
+		val, err := buf.ReadUB1()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readPrimaryHashes: failed", "error", err, "index", i, "width", osonPrimaryDictHashIDSizeUB1)
 			return nil, err
@@ -803,12 +811,12 @@ func (h *osonHeader) readPrimaryHashes(buf *osonBuffer, count int) ([]uint32, er
 //
 // Errors:
 //   - Returns an internal error if the flag-selected UB2 or UB4 offset array is truncated.
-func (h *osonHeader) readPrimaryOffsets(buf *osonBuffer, count int) ([]int, error) {
+func (h *osonHeader) readPrimaryOffsets(buf *drvCommon.ReadBuffer, count int) ([]int, error) {
 	offsets := make([]int, count)
 	for i := range count {
 		// Primary dictionary offsets widen with the declared heap-size width.
 		if h.isSet(osonFlagFieldHeapSizeUB4Mask) {
-			val, err := buf.readUB4()
+			val, err := buf.ReadUB4()
 			if err != nil {
 				common.Odl.Debug("osonHeader.readPrimaryOffsets: failed", "error", err, "index", i, "width", osonUB4Size)
 				return nil, err
@@ -817,7 +825,7 @@ func (h *osonHeader) readPrimaryOffsets(buf *osonBuffer, count int) ([]int, erro
 			offsets[i] = int(val)
 		} else {
 			// Small heaps keep offsets compact as UB2 entries.
-			val, err := buf.readUB2()
+			val, err := buf.ReadUB2()
 			if err != nil {
 				common.Odl.Debug("osonHeader.readPrimaryOffsets: failed", "error", err, "index", i, "width", osonUB2Size)
 				return nil, err
@@ -835,11 +843,11 @@ func (h *osonHeader) readPrimaryOffsets(buf *osonBuffer, count int) ([]int, erro
 //
 // Errors:
 //   - Returns an internal error if the hash array is truncated.
-func (h *osonHeader) readSecondaryHashes(buf *osonBuffer, count int) ([]uint32, error) {
+func (h *osonHeader) readSecondaryHashes(buf *drvCommon.ReadBuffer, count int) ([]uint32, error) {
 	hashIDs := make([]uint32, count)
 	for i := range count {
 		// Preserve the compact on-wire UB2 values as uint32 for uniform searches.
-		val, err := buf.readUB2()
+		val, err := buf.ReadUB2()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readSecondaryHashes: failed", "error", err, "index", i, "width", osonSecondaryDictHashIDSizeUB2)
 			return nil, err
@@ -854,12 +862,12 @@ func (h *osonHeader) readSecondaryHashes(buf *osonBuffer, count int) ([]uint32, 
 //
 // Errors:
 //   - Returns an internal error if the flag-selected offset array is truncated.
-func (h *osonHeader) readSecondaryOffsets(buf *osonBuffer, count int) ([]int, error) {
+func (h *osonHeader) readSecondaryOffsets(buf *drvCommon.ReadBuffer, count int) ([]int, error) {
 	offsets := make([]int, count)
 	if h.secondaryFlags&osonFlagSecondaryFieldOffsetsUB2Mask != 0 {
 		// Small long-key heaps can keep the offset array compact as UB2 entries.
 		for i := 0; i < count; i++ {
-			val, err := buf.readUB2()
+			val, err := buf.ReadUB2()
 			if err != nil {
 				common.Odl.Debug("osonHeader.readSecondaryOffsets: failed", "error", err, "index", i, "width", osonUB2Size)
 				return nil, err
@@ -870,7 +878,7 @@ func (h *osonHeader) readSecondaryOffsets(buf *osonBuffer, count int) ([]int, er
 	}
 	// Otherwise offsets are stored in full UB4 width.
 	for i := 0; i < count; i++ {
-		val, err := buf.readUB4()
+		val, err := buf.ReadUB4()
 		if err != nil {
 			common.Odl.Debug("osonHeader.readSecondaryOffsets: failed", "error", err, "index", i, "width", osonUB4Size)
 			return nil, err

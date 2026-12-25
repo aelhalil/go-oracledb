@@ -77,6 +77,9 @@ func Parse(data drvCommon.B1Array) (drvCommon.JSONNode, error) {
 			"flags", header.flags,
 			"treeOffset", header.treeSegmentStartOffset,
 			"treeBytes", header.treeSegmentByteLength)
+		if bufferErr, ok := err.(oracleErrors.SQLError); ok && bufferErr.ErrorCode() == string(oracleErrors.InvalidBufferOperation) {
+			return nil, common.NewOracleError(oracleErrors.InternalError, err)
+		}
 		return nil, err
 	}
 
@@ -132,7 +135,7 @@ func classifyJSONValue(value any) (drvCommon.Kind, error) {
 // nodeBase provides the shared encoded-document context for OSON nodes.
 type nodeBase struct {
 	// buffer for the current OSON document.
-	buf *osonBuffer
+	buf *drvCommon.ReadBuffer
 	// OSON header for the current document.
 	header *osonHeader
 	// offset is the absolute document offset of this node's effective opcode.
@@ -175,7 +178,7 @@ func IsOson(data drvCommon.B1Array) bool {
 // Errors:
 //   - buffer-read failure.
 //   - malformed redirect or unsupported node layout.
-func newNodeAt(buf *osonBuffer, header *osonHeader, offset int, parent *nodeBase) (drvCommon.JSONNode, error) {
+func newNodeAt(buf *drvCommon.ReadBuffer, header *osonHeader, offset int, parent *nodeBase) (drvCommon.JSONNode, error) {
 	resolvedOffset := offset
 	seen := make(map[int]struct{})
 	var opcode drvCommon.UB1
@@ -195,7 +198,10 @@ func newNodeAt(buf *osonBuffer, header *osonHeader, offset int, parent *nodeBase
 		seen[resolvedOffset] = struct{}{}
 
 		var err error
-		opcode, err = buf.readUB1At(resolvedOffset)
+		if err := buf.Seek(resolvedOffset); err != nil {
+			return nil, err
+		}
+		opcode, err = buf.ReadUB1()
 		if err != nil {
 			common.Odl.Debug("newNodeAt: failed", "error", err, "offset", resolvedOffset)
 			return nil, err
@@ -240,7 +246,7 @@ func newNodeAt(buf *osonBuffer, header *osonHeader, offset int, parent *nodeBase
 }
 
 // redirectedNodeOffset resolves one redirect opcode to the target node offset.
-func redirectedNodeOffset(buf *osonBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) (int, bool, error) {
+func redirectedNodeOffset(buf *drvCommon.ReadBuffer, header *osonHeader, offset int, opcode drvCommon.UB1) (int, bool, error) {
 	switch {
 
 	case isUpdatedOverflowObjectOpcode(opcode):
@@ -250,14 +256,20 @@ func redirectedNodeOffset(buf *osonBuffer, header *osonHeader, offset int, opcod
 		nextOffset, err := header.resolveOverflowOffset(offset)
 		return nextOffset, true, err
 	case opcode == osonOpUpdateForwardUB2:
-		relativeOffset, err := buf.readUB2At(offset + osonUB1Size)
+		if err := buf.Seek(offset + osonUB1Size); err != nil {
+			return 0, false, err
+		}
+		relativeOffset, err := buf.ReadUB2()
 		if err != nil {
 			return 0, false, err
 		}
 		nextOffset, err := header.resolveForwardedOffset(int(relativeOffset))
 		return nextOffset, true, err
 	case opcode == osonOpUpdateForwardUB4:
-		relativeOffset, err := buf.readUB4At(offset + osonUB1Size)
+		if err := buf.Seek(offset + osonUB1Size); err != nil {
+			return 0, false, err
+		}
+		relativeOffset, err := buf.ReadUB4()
 		if err != nil {
 			return 0, false, err
 		}
@@ -296,24 +308,33 @@ func childOffsetSize(opcode drvCommon.UB1) int {
 
 // readContainerCountAt decodes the direct child-count prefix used by ordinary
 // array/object containers.
-func readContainerCountAt(buf *osonBuffer, offset int, opcode drvCommon.UB1) (count, nextOffset int, err error) {
+func readContainerCountAt(buf *drvCommon.ReadBuffer, offset int, opcode drvCommon.UB1) (count, nextOffset int, err error) {
 	switch opcode & osonOpChildSizeBits {
 	case osonOpChildCountUB1:
-		val, readErr := buf.readUB1At(offset)
+		if err := buf.Seek(offset); err != nil {
+			return 0, 0, err
+		}
+		val, readErr := buf.ReadUB1()
 		if readErr != nil {
-			return 0, 0, readErr
+			return 0, 0, common.NewOracleError(oracleErrors.InternalError, readErr)
 		}
 		return int(val), offset + osonUB1Size, nil
 	case osonOpChildCountUB2:
-		val, readErr := buf.readUB2At(offset)
+		if err := buf.Seek(offset); err != nil {
+			return 0, 0, err
+		}
+		val, readErr := buf.ReadUB2()
 		if readErr != nil {
-			return 0, 0, readErr
+			return 0, 0, common.NewOracleError(oracleErrors.InternalError, readErr)
 		}
 		return int(val), offset + osonUB2Size, nil
 	case osonOpChildCountUB4:
-		val, readErr := buf.readUB4At(offset)
+		if err := buf.Seek(offset); err != nil {
+			return 0, 0, err
+		}
+		val, readErr := buf.ReadUB4()
 		if readErr != nil {
-			return 0, 0, readErr
+			return 0, 0, common.NewOracleError(oracleErrors.InternalError, readErr)
 		}
 
 		return int(val), offset + osonUB4Size, nil
@@ -339,7 +360,7 @@ func readContainerCountAt(buf *osonBuffer, offset int, opcode drvCommon.UB1) (co
 //
 // Errors:
 //   - child-offset decode failure.
-func readChildOffsetsAt(buf *osonBuffer, header *osonHeader, containerOffset, start, count int, opcode drvCommon.UB1) ([]int, error) {
+func readChildOffsetsAt(buf *drvCommon.ReadBuffer, header *osonHeader, containerOffset, start, count int, opcode drvCommon.UB1) ([]int, error) {
 	size := childOffsetSize(opcode)
 	if err := ensureNodeTableRange(buf, start, count, size, "readChildOffsetsAt"); err != nil {
 		return nil, err
@@ -358,10 +379,10 @@ func readChildOffsetsAt(buf *osonBuffer, header *osonHeader, containerOffset, st
 
 // ensureNodeTableRange validates an untrusted node table before allocation.
 // Callers supply a non-nil buffer and a width from childOffsetSize or numFieldIDBytes.
-func ensureNodeTableRange(buf *osonBuffer, start, count, width int, stage string) error {
-	if start < 0 || count < 0 || start > buf.size() || count > (buf.size()-start)/width {
-		details := fmt.Sprintf("node table at offset %d with %d entries of %d bytes exceeds %d-byte document", start, count, width, buf.size())
-		common.Odl.Debug(stage+": failed", "reason", details, "start", start, "count", count, "width", width, "documentSize", buf.size())
+func ensureNodeTableRange(buf *drvCommon.ReadBuffer, start, count, width int, stage string) error {
+	if start < 0 || count < 0 || start > buf.Size() || count > (buf.Size()-start)/width {
+		details := fmt.Sprintf("node table at offset %d with %d entries of %d bytes exceeds %d-byte document", start, count, width, buf.Size())
+		common.Odl.Debug(stage+": failed", "reason", details, "start", start, "count", count, "width", width, "documentSize", buf.Size())
 		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 	return nil
@@ -381,7 +402,7 @@ func ensureNodeTableRange(buf *osonBuffer, start, count, width int, stage string
 //
 // Errors:
 //   - buffer-read failure.
-func readChildOffsetAt(buf *osonBuffer, header *osonHeader, containerOffset, entryOffset, width int) (int, error) {
+func readChildOffsetAt(buf *drvCommon.ReadBuffer, header *osonHeader, containerOffset, entryOffset, width int) (int, error) {
 	treeStart := header.segmentOffsetForNode(containerOffset)
 	containerTreeOffset := containerOffset - treeStart
 
@@ -394,13 +415,19 @@ func readChildOffsetAt(buf *osonBuffer, header *osonHeader, containerOffset, ent
 	}
 
 	if width == osonUB2Size {
-		val, err := buf.readUB2At(entryOffset)
+		if err := buf.Seek(entryOffset); err != nil {
+			return 0, err
+		}
+		val, err := buf.ReadUB2()
 		if err != nil {
 			return 0, err
 		}
 		return header.treeSegmentOffset() + int(val), nil
 	}
-	val, err := buf.readUB4At(entryOffset)
+	if err := buf.Seek(entryOffset); err != nil {
+		return 0, err
+	}
+	val, err := buf.ReadUB4()
 	if err != nil {
 		return 0, err
 	}
@@ -420,11 +447,14 @@ func readChildOffsetAt(buf *osonBuffer, header *osonHeader, containerOffset, ent
 //
 // Errors:
 //   - buffer-read failure.
-func readRelativeChildOffset(buf *osonBuffer, entryOffset, width int) (int, error) {
+func readRelativeChildOffset(buf *drvCommon.ReadBuffer, entryOffset, width int) (int, error) {
+	if err := buf.Seek(entryOffset); err != nil {
+		return 0, err
+	}
 	if width == osonUB2Size {
-		val, err := buf.readSB2At(entryOffset)
+		val, err := buf.ReadSB2()
 		return int(val), err
 	}
-	val, err := buf.readSB4At(entryOffset)
+	val, err := buf.ReadSB4()
 	return int(val), err
 }

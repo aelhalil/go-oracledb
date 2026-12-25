@@ -38,7 +38,6 @@
 package oson
 
 import (
-	"encoding/binary"
 	stdjson "encoding/json"
 	"fmt"
 	"math"
@@ -194,13 +193,13 @@ func (enc *osonEncoder) encode(value any) (drvCommon.B1Array, error) {
 
 // encodeScalarDocument converts a supported scalar value into an OSON document.
 func (enc *osonEncoder) encodeScalarDocument(value any) (drvCommon.B1Array, error) {
-	var tree osonWriteBuffer
-	err := enc.writeScalarNode(&tree, value)
+	tree := drvCommon.NewGrowableWriteBuffer(drvCommon.BIG_ENDIAN)
+	err := enc.writeScalarNode(tree, value)
 	if err != nil {
 		return nil, err
 	}
 
-	enc.treeSegmentBytes = tree.bytes()
+	enc.treeSegmentBytes = tree.Bytes()
 	enc.prepareScalarHeader()
 
 	doc := enc.generateScalarDocument()
@@ -226,16 +225,16 @@ func (enc *osonEncoder) prepareScalarHeader() {
 
 // generateScalarDocument builds a scalar OSON document with the tree segment after the header.
 func (enc *osonEncoder) generateScalarDocument() drvCommon.B1Array {
-	var out osonWriteBuffer
-	out.writeUB4(drvCommon.UB4(osonMagicPrefix | int(enc.version)))
-	out.writeUB2(enc.flags)
+	out := drvCommon.NewGrowableWriteBuffer(drvCommon.BIG_ENDIAN)
+	_ = out.WriteUB4(drvCommon.UB4(osonMagicPrefix | int(enc.version)))
+	_ = out.WriteUB2(enc.flags)
 	if enc.flags&osonFlagTreeSegmentSizeUB4Mask != 0 {
-		out.writeUB4(drvCommon.UB4(len(enc.treeSegmentBytes)))
+		_ = out.WriteUB4(drvCommon.UB4(len(enc.treeSegmentBytes)))
 	} else {
-		out.writeUB2(drvCommon.UB2(len(enc.treeSegmentBytes)))
+		_ = out.WriteUB2(drvCommon.UB2(len(enc.treeSegmentBytes)))
 	}
-	out.writeBytes(enc.treeSegmentBytes)
-	return out.bytes()
+	_ = out.WriteBytes(enc.treeSegmentBytes)
+	return out.Bytes()
 }
 
 // encodeContainer converts a supported object or array into an OSON document.
@@ -276,12 +275,12 @@ func (enc *osonEncoder) prepareDictionary(value any) error {
 
 // prepareTreeSegment emits the container tree and stores the final segment.
 func (enc *osonEncoder) prepareTreeSegment(value any) error {
-	var tree osonWriteBuffer
-	if err := enc.writeNode(&tree, value, osonUB4Size); err != nil {
+	tree := drvCommon.NewGrowableWriteBuffer(drvCommon.BIG_ENDIAN)
+	if err := enc.writeNode(tree, value, osonUB4Size); err != nil {
 		return err
 	}
 
-	enc.treeSegmentBytes = tree.bytes()
+	enc.treeSegmentBytes = tree.Bytes()
 	return nil
 }
 
@@ -321,25 +320,25 @@ func (enc *osonEncoder) prepareContainerHeader() {
 // building the tree, so the document does not need the relative-offset header
 // flag.
 func (enc *osonEncoder) generateContainerDocument() drvCommon.B1Array {
-	var out osonWriteBuffer
-	out.writeUB4(drvCommon.UB4(osonMagicPrefix | int(enc.version)))
-	out.writeUB2(enc.flags)
-	enc.writePrimaryDictionaryHeader(&out, enc.primaryHeapSize)
+	out := drvCommon.NewGrowableWriteBuffer(drvCommon.BIG_ENDIAN)
+	_ = out.WriteUB4(drvCommon.UB4(osonMagicPrefix | int(enc.version)))
+	_ = out.WriteUB2(enc.flags)
+	enc.writePrimaryDictionaryHeader(out, enc.primaryHeapSize)
 	if len(enc.dict.secondary) > 0 {
-		enc.writeSecondaryDictionaryHeader(&out, enc.secondaryHeapSize)
+		enc.writeSecondaryDictionaryHeader(out, enc.secondaryHeapSize)
 	}
-	enc.writeTreeSegmentSize(&out, enc.flags, len(enc.treeSegmentBytes))
+	enc.writeTreeSegmentSize(out, enc.flags, len(enc.treeSegmentBytes))
 	// Tiny-node statistics are metadata. The tree is self-describing
 	// without this value, so the encoder writes zero until it collects these
 	// statistics as part of tree construction.
-	out.writeUB2(0)
+	_ = out.WriteUB2(0)
 
-	enc.writeDictionary(&out, enc.dict.primary, osonUB1Size)
+	enc.writeDictionary(out, enc.dict.primary, osonUB1Size)
 	if len(enc.dict.secondary) > 0 {
-		enc.writeDictionary(&out, enc.dict.secondary, osonUB2Size)
+		enc.writeDictionary(out, enc.dict.secondary, osonUB2Size)
 	}
-	out.writeBytes(enc.treeSegmentBytes)
-	return out.bytes()
+	_ = out.WriteBytes(enc.treeSegmentBytes)
+	return out.Bytes()
 }
 
 // collectFieldNames gathers object keys for the OSON field-name dictionary.
@@ -467,7 +466,7 @@ func sortFieldNames(fields []*fieldNameEntry) {
 }
 
 // writeNode writes one OSON tree node for a supported Go value.
-func (enc *osonEncoder) writeNode(tree *osonWriteBuffer, value any, childOffsetSize int) error {
+func (enc *osonEncoder) writeNode(tree *drvCommon.GrowableWriteBuffer, value any, childOffsetSize int) error {
 	kind, err := classifyJSONValue(value)
 	if err != nil {
 		common.Odl.Debug("osonEncoder.writeNode: failed", "error", err, "goType", fmt.Sprintf("%T", value))
@@ -490,15 +489,18 @@ func (enc *osonEncoder) bufferPatchError(operation string, err error) error {
 }
 
 // writeArrayNode writes one array node and its elements.
-func (enc *osonEncoder) writeArrayNode(tree *osonWriteBuffer, value []any, elementOffsetSize int) error {
-	nodeOffset := tree.position()
+func (enc *osonEncoder) writeArrayNode(tree *drvCommon.GrowableWriteBuffer, value []any, elementOffsetSize int) error {
+	nodeOffset := tree.Position()
 	count := len(value)
-	tree.writeUB1(containerOpcode(osonOpArrayType, count, elementOffsetSize))
-	tree.writeContainerCount(count)
+	_ = tree.WriteUB1(containerOpcode(osonOpArrayType, count, elementOffsetSize))
+	writeContainerCount(tree, count)
 
-	offsetStart := tree.reserve(count * elementOffsetSize)
+	offsetStart, err := tree.Reserve(count * elementOffsetSize)
+	if err != nil {
+		return enc.bufferPatchError("writeArrayNode", err)
+	}
 	for i, child := range value {
-		if err := tree.patchUint(offsetStart+i*elementOffsetSize, elementOffsetSize, tree.position()); err != nil {
+		if err := patchUint(tree, offsetStart+i*elementOffsetSize, elementOffsetSize, tree.Position()); err != nil {
 			return enc.bufferPatchError("writeArrayNode", err)
 		}
 		if err := enc.writeNode(tree, child, elementOffsetSize); err != nil {
@@ -509,21 +511,21 @@ func (enc *osonEncoder) writeArrayNode(tree *osonWriteBuffer, value []any, eleme
 		common.Odl.Finest("osonEncoder.writeArrayNode: completed",
 			"treeOffset", nodeOffset,
 			"elements", count,
-			"encodedBytes", tree.position()-nodeOffset)
+			"encodedBytes", tree.Position()-nodeOffset)
 	}
 	return nil
 }
 
 // writeObjectNode writes an object node and its member values in finalized
 // dictionary field-ID order. The field-name dictionary must be prepared first.
-func (enc *osonEncoder) writeObjectNode(tree *osonWriteBuffer, value map[string]any, childOffsetSize int) error {
+func (enc *osonEncoder) writeObjectNode(tree *drvCommon.GrowableWriteBuffer, value map[string]any, childOffsetSize int) error {
 	// objectMember pairs a field ID with its child value while sorting.
 	type objectMember struct {
 		fieldID int
 		value   any
 	}
 
-	nodeOffset := tree.position()
+	nodeOffset := tree.Position()
 	// Resolve field names to OSON field IDs.
 	members := make([]objectMember, 0, len(value))
 	for key, child := range value {
@@ -537,18 +539,24 @@ func (enc *osonEncoder) writeObjectNode(tree *osonWriteBuffer, value map[string]
 	sort.Slice(members, func(i, j int) bool {
 		return members[i].fieldID < members[j].fieldID
 	})
-	tree.writeUB1(containerOpcode(osonOpObjectType, len(members), childOffsetSize))
-	tree.writeContainerCount(len(members))
+	_ = tree.WriteUB1(containerOpcode(osonOpObjectType, len(members), childOffsetSize))
+	writeContainerCount(tree, len(members))
 
 	// Reserve field-ID and child-offset tables before writing child nodes.
-	fieldIDStart := tree.reserve(len(members) * enc.dict.fieldIDWidth)
-	offsetStart := tree.reserve(len(members) * childOffsetSize)
+	fieldIDStart, err := tree.Reserve(len(members) * enc.dict.fieldIDWidth)
+	if err != nil {
+		return enc.bufferPatchError("writeObjectNode", err)
+	}
+	offsetStart, err := tree.Reserve(len(members) * childOffsetSize)
+	if err != nil {
+		return enc.bufferPatchError("writeObjectNode", err)
+	}
 	for i, member := range members {
 		// Patch this member's IDs and offset, then write its value node.
-		if err := tree.patchUint(fieldIDStart+i*enc.dict.fieldIDWidth, enc.dict.fieldIDWidth, member.fieldID); err != nil {
+		if err := patchUint(tree, fieldIDStart+i*enc.dict.fieldIDWidth, enc.dict.fieldIDWidth, member.fieldID); err != nil {
 			return enc.bufferPatchError("writeObjectNode", err)
 		}
-		if err := tree.patchUint(offsetStart+i*childOffsetSize, childOffsetSize, tree.position()); err != nil {
+		if err := patchUint(tree, offsetStart+i*childOffsetSize, childOffsetSize, tree.Position()); err != nil {
 			return enc.bufferPatchError("writeObjectNode", err)
 		}
 		if err := enc.writeNode(tree, member.value, childOffsetSize); err != nil {
@@ -559,28 +567,28 @@ func (enc *osonEncoder) writeObjectNode(tree *osonWriteBuffer, value map[string]
 		common.Odl.Finest("osonEncoder.writeObjectNode: completed",
 			"treeOffset", nodeOffset,
 			"members", len(members),
-			"encodedBytes", tree.position()-nodeOffset)
+			"encodedBytes", tree.Position()-nodeOffset)
 	}
 	return nil
 }
 
 // writeScalarNode writes one supported scalar value into the OSON tree.
-func (enc *osonEncoder) writeScalarNode(tree *osonWriteBuffer, value any) error {
+func (enc *osonEncoder) writeScalarNode(tree *drvCommon.GrowableWriteBuffer, value any) error {
 	switch v := value.(type) {
 	case nil:
-		tree.writeUB1(osonOpNull)
+		_ = tree.WriteUB1(osonOpNull)
 		if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 			common.Odl.Finest("osonEncoder.writeScalarNode: null", "opcode", osonOpNull)
 		}
 		return nil
 	case bool:
 		if v {
-			tree.writeUB1(osonOpTrue)
+			_ = tree.WriteUB1(osonOpTrue)
 			if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 				common.Odl.Finest("osonEncoder.writeScalarNode: boolean", "opcode", osonOpTrue)
 			}
 		} else {
-			tree.writeUB1(osonOpFalse)
+			_ = tree.WriteUB1(osonOpFalse)
 			if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 				common.Odl.Finest("osonEncoder.writeScalarNode: boolean", "opcode", osonOpFalse)
 			}
@@ -627,7 +635,7 @@ func (enc *osonEncoder) writeScalarNode(tree *osonWriteBuffer, value any) error 
 }
 
 // writeTime writes value using the configured OSON temporal scalar.
-func (enc *osonEncoder) writeTime(tree *osonWriteBuffer, value time.Time) error {
+func (enc *osonEncoder) writeTime(tree *drvCommon.GrowableWriteBuffer, value time.Time) error {
 	switch enc.options.TimeEncoding {
 	case drvCommon.JSONTimeAsDate:
 		payload, err := converters.EncodeDate(value)
@@ -635,8 +643,8 @@ func (enc *osonEncoder) writeTime(tree *osonWriteBuffer, value time.Time) error 
 			common.Odl.Debug("osonEncoder.writeTime: failed", "reason", "encode Oracle DATE", "error", err)
 			return common.NewOracleError(oracleErrors.OsonEncodingError, err)
 		}
-		tree.writeUB1(osonOpDate)
-		tree.writeBytes(payload)
+		_ = tree.WriteUB1(osonOpDate)
+		_ = tree.WriteBytes(payload)
 		return nil
 	case drvCommon.JSONTimeAsTimestampTZ:
 		payload, err := encodeTimestampTZ(value)
@@ -644,8 +652,8 @@ func (enc *osonEncoder) writeTime(tree *osonWriteBuffer, value time.Time) error 
 			common.Odl.Debug("osonEncoder.writeTime: failed", "reason", "encode Oracle TIMESTAMP WITH TIME ZONE", "error", err)
 			return common.NewOracleError(oracleErrors.OsonEncodingError, err)
 		}
-		tree.writeUB1(osonOpTimestampTZ)
-		tree.writeBytes(payload)
+		_ = tree.WriteUB1(osonOpTimestampTZ)
+		_ = tree.WriteBytes(payload)
 		return nil
 	}
 
@@ -655,8 +663,8 @@ func (enc *osonEncoder) writeTime(tree *osonWriteBuffer, value time.Time) error 
 		common.Odl.Debug("osonEncoder.writeTime: failed", "reason", "encode Oracle TIMESTAMP", "error", err)
 		return common.NewOracleError(oracleErrors.OsonEncodingError, err)
 	}
-	tree.writeUB1(osonOpTimestamp)
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(osonOpTimestamp)
+	_ = tree.WriteBytes(payload)
 
 	return nil
 }
@@ -669,8 +677,8 @@ func (enc *osonEncoder) writeTime(tree *osonWriteBuffer, value time.Time) error 
 //	32..255     => [0x33][UB1 length][bytes]
 //	256..65535  => [0x37][UB2 length][bytes]
 //	65536..UB4  => [0x38][UB4 length][bytes]
-func (enc *osonEncoder) writeString(tree *osonWriteBuffer, value string) error {
-	nodeOffset := tree.position()
+func (enc *osonEncoder) writeString(tree *drvCommon.GrowableWriteBuffer, value string) error {
+	nodeOffset := tree.Position()
 	raw := []byte(value)
 	if len(raw) > math.MaxUint32 {
 		details := fmt.Sprintf("string scalar length %d exceeds OSON UB4 length limit %d", len(raw), math.MaxUint32)
@@ -680,51 +688,51 @@ func (enc *osonEncoder) writeString(tree *osonWriteBuffer, value string) error {
 
 	switch {
 	case len(raw) <= int(osonOpShortStringMax):
-		tree.writeUB1(drvCommon.UB1(len(raw)))
+		_ = tree.WriteUB1(drvCommon.UB1(len(raw)))
 	case len(raw) <= math.MaxUint8:
-		tree.writeUB1(osonOpStringUB1)
-		tree.writeUB1(drvCommon.UB1(len(raw)))
+		_ = tree.WriteUB1(osonOpStringUB1)
+		_ = tree.WriteUB1(drvCommon.UB1(len(raw)))
 	case len(raw) <= math.MaxUint16:
-		tree.writeUB1(osonOpStringUB2)
-		tree.writeUB2(drvCommon.UB2(len(raw)))
+		_ = tree.WriteUB1(osonOpStringUB2)
+		_ = tree.WriteUB2(drvCommon.UB2(len(raw)))
 	default:
-		tree.writeUB1(osonOpStringUB4)
-		tree.writeUB4(drvCommon.UB4(len(raw)))
+		_ = tree.WriteUB1(osonOpStringUB4)
+		_ = tree.WriteUB4(drvCommon.UB4(len(raw)))
 	}
-	tree.writeBytes(drvCommon.B1Array(raw))
+	_ = tree.WriteBytes(drvCommon.B1Array(raw))
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeString: completed",
-			"opcode", tree.data[nodeOffset],
+			"opcode", tree.Bytes()[nodeOffset],
 			"payloadLength", len(raw))
 	}
 	return nil
 }
 
 // writeInt32 encodes value as an OSON SB4 signed integer.
-func (enc *osonEncoder) writeInt32(tree *osonWriteBuffer, value int32) {
+func (enc *osonEncoder) writeInt32(tree *drvCommon.GrowableWriteBuffer, value int32) {
 	payload, _ := converters.EncodeInt(int64(value))
 	opcode := osonOpCompactSigned32Prefix | drvCommon.UB1(len(payload))
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeInt32: completed", "opcode", opcode, "payloadLength", len(payload))
 	}
-	tree.writeUB1(opcode)
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(opcode)
+	_ = tree.WriteBytes(payload)
 }
 
 // writeInt64 encodes value as an OSON SB8 signed integer.
-func (enc *osonEncoder) writeInt64(tree *osonWriteBuffer, value int64) {
+func (enc *osonEncoder) writeInt64(tree *drvCommon.GrowableWriteBuffer, value int64) {
 	payload, _ := converters.EncodeInt(value)
 
 	opcode := osonOpCompactSigned64Prefix | drvCommon.UB1(len(payload))
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeInt64: completed", "opcode", opcode, "payloadLength", len(payload))
 	}
-	tree.writeUB1(opcode)
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(opcode)
+	_ = tree.WriteBytes(payload)
 }
 
 // writeUInt writes an unsigned integer as a generic Oracle NUMBER.
-func (enc *osonEncoder) writeUInt(tree *osonWriteBuffer, value uint64) {
+func (enc *osonEncoder) writeUInt(tree *drvCommon.GrowableWriteBuffer, value uint64) {
 	payload, _ := converters.EncodeUInt(value)
 	writeOracleNumberPayload(tree, payload)
 }
@@ -732,27 +740,27 @@ func (enc *osonEncoder) writeUInt(tree *osonWriteBuffer, value uint64) {
 // writeOracleNumberPayload selects the generic Oracle NUMBER opcode after the
 // payload has been encoded. Compact NUMBER stores payload length minus one in
 // the opcode; larger payloads use an explicit UB1 length.
-func writeOracleNumberPayload(tree *osonWriteBuffer, payload drvCommon.B1Array) {
+func writeOracleNumberPayload(tree *drvCommon.GrowableWriteBuffer, payload drvCommon.B1Array) {
 	if len(payload) <= _compactOracleNumberMaxPayloadLen {
 		opcode := osonOpCompactOracleNumberPrefix | drvCommon.UB1(len(payload)-1)
 		if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 			common.Odl.Finest("writeOracleNumberPayload: compact oracle number", "opcode", opcode, "payloadLength", len(payload))
 		}
-		tree.writeUB1(opcode)
-		tree.writeBytes(payload)
+		_ = tree.WriteUB1(opcode)
+		_ = tree.WriteBytes(payload)
 		return
 	}
 
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("writeOracleNumberPayload: explicit oracle number", "opcode", osonOpOracleNumber, "payloadLength", len(payload))
 	}
-	tree.writeUB1(osonOpOracleNumber)
-	tree.writeUB1(drvCommon.UB1(len(payload)))
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(osonOpOracleNumber)
+	_ = tree.WriteUB1(drvCommon.UB1(len(payload)))
+	_ = tree.WriteBytes(payload)
 }
 
 // writeStringNumber writes a JSON number as string.
-func (enc *osonEncoder) writeStringNumber(tree *osonWriteBuffer, value string) error {
+func (enc *osonEncoder) writeStringNumber(tree *drvCommon.GrowableWriteBuffer, value string) error {
 	// Validate the JSON number string.
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -771,9 +779,9 @@ func (enc *osonEncoder) writeStringNumber(tree *osonWriteBuffer, value string) e
 		return common.NewOracleError(oracleErrors.OsonEncodingError, nil)
 	}
 
-	tree.writeUB1(osonOpStringNumber)
-	tree.writeUB1(drvCommon.UB1(len(raw)))
-	tree.writeBytes(raw)
+	_ = tree.WriteUB1(osonOpStringNumber)
+	_ = tree.WriteUB1(drvCommon.UB1(len(raw)))
+	_ = tree.WriteBytes(raw)
 
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeStringNumber: string number", "payloadLength", len(raw))
@@ -782,11 +790,11 @@ func (enc *osonEncoder) writeStringNumber(tree *osonWriteBuffer, value string) e
 }
 
 // writeBinaryFloat writes a fixed-width binary float scalar.
-func (enc *osonEncoder) writeBinaryFloat(tree *osonWriteBuffer, value float32) {
+func (enc *osonEncoder) writeBinaryFloat(tree *drvCommon.GrowableWriteBuffer, value float32) {
 	payload, _ := converters.EncodeBinaryFloat(value)
 
-	tree.writeUB1(osonOpBinaryFloat)
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(osonOpBinaryFloat)
+	_ = tree.WriteBytes(payload)
 
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeBinaryFloat: binary float", "opcode", osonOpBinaryFloat, "payloadLength", len(payload))
@@ -794,11 +802,11 @@ func (enc *osonEncoder) writeBinaryFloat(tree *osonWriteBuffer, value float32) {
 }
 
 // writeBinaryDouble writes a fixed-width binary double scalar.
-func (enc *osonEncoder) writeBinaryDouble(tree *osonWriteBuffer, value float64) {
+func (enc *osonEncoder) writeBinaryDouble(tree *drvCommon.GrowableWriteBuffer, value float64) {
 	payload, _ := converters.EncodeBinaryDouble(value)
 
-	tree.writeUB1(osonOpBinaryDouble)
-	tree.writeBytes(payload)
+	_ = tree.WriteUB1(osonOpBinaryDouble)
+	_ = tree.WriteBytes(payload)
 
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeBinaryDouble: binary double", "opcode", osonOpBinaryDouble, "payloadLength", len(payload))
@@ -806,8 +814,8 @@ func (enc *osonEncoder) writeBinaryDouble(tree *osonWriteBuffer, value float64) 
 }
 
 // writeBinary writes a variable-length binary scalar.
-func (enc *osonEncoder) writeBinary(tree *osonWriteBuffer, value drvCommon.B1Array) error {
-	nodeOffset := tree.position()
+func (enc *osonEncoder) writeBinary(tree *drvCommon.GrowableWriteBuffer, value drvCommon.B1Array) error {
+	nodeOffset := tree.Position()
 	if len(value) > math.MaxUint32 {
 		details := fmt.Sprintf("binary scalar length %d exceeds OSON UB4 length limit %d", len(value), math.MaxUint32)
 		common.Odl.Debug("osonEncoder.writeBinary: failed", "reason", details, "length", len(value))
@@ -815,17 +823,17 @@ func (enc *osonEncoder) writeBinary(tree *osonWriteBuffer, value drvCommon.B1Arr
 	}
 
 	if len(value) <= math.MaxUint16 {
-		tree.writeUB1(osonOpBinaryUB2)
-		tree.writeUB2(drvCommon.UB2(len(value)))
+		_ = tree.WriteUB1(osonOpBinaryUB2)
+		_ = tree.WriteUB2(drvCommon.UB2(len(value)))
 	} else {
-		tree.writeUB1(osonOpBinaryUB4)
-		tree.writeUB4(drvCommon.UB4(len(value)))
+		_ = tree.WriteUB1(osonOpBinaryUB4)
+		_ = tree.WriteUB4(drvCommon.UB4(len(value)))
 	}
 
-	tree.writeBytes(value)
+	_ = tree.WriteBytes(value)
 	if common.Odl.Enabled(common.BackgroundContext, common.OlFinest) {
 		common.Odl.Finest("osonEncoder.writeBinary: completed",
-			"opcode", tree.data[nodeOffset],
+			"opcode", tree.Bytes()[nodeOffset],
 			"payloadLength", len(value))
 	}
 	return nil
@@ -849,39 +857,39 @@ func containerOpcode(base drvCommon.UB1, count, childOffsetSize int) drvCommon.U
 }
 
 // writePrimaryDictionaryHeader writes the primary dictionary count and heap size.
-func (enc *osonEncoder) writePrimaryDictionaryHeader(out *osonWriteBuffer, heapSize int) {
+func (enc *osonEncoder) writePrimaryDictionaryHeader(out *drvCommon.GrowableWriteBuffer, heapSize int) {
 	enc.writeUint(out, enc.dict.fieldIDWidth, len(enc.dict.primary))
 	if heapSize > math.MaxUint16 {
-		out.writeUB4(drvCommon.UB4(heapSize))
+		_ = out.WriteUB4(drvCommon.UB4(heapSize))
 	} else {
-		out.writeUB2(drvCommon.UB2(heapSize))
+		_ = out.WriteUB2(drvCommon.UB2(heapSize))
 	}
 }
 
 // writeSecondaryDictionaryHeader writes the secondary dictionary header for long field names.
-func (enc *osonEncoder) writeSecondaryDictionaryHeader(out *osonWriteBuffer, heapSize int) {
+func (enc *osonEncoder) writeSecondaryDictionaryHeader(out *drvCommon.GrowableWriteBuffer, heapSize int) {
 	var secondaryFlags drvCommon.UB2
 	if heapSize <= math.MaxUint16 {
 		secondaryFlags |= osonFlagSecondaryFieldOffsetsUB2Mask
 	}
 
-	out.writeUB2(secondaryFlags)
-	out.writeUB4(drvCommon.UB4(len(enc.dict.secondary)))
-	out.writeUB4(drvCommon.UB4(heapSize))
+	_ = out.WriteUB2(secondaryFlags)
+	_ = out.WriteUB4(drvCommon.UB4(len(enc.dict.secondary)))
+	_ = out.WriteUB4(drvCommon.UB4(heapSize))
 }
 
 // writeTreeSegmentSize writes the tree byte length using the width selected in
 // the primary header flags.
-func (enc *osonEncoder) writeTreeSegmentSize(out *osonWriteBuffer, flags drvCommon.UB2, size int) {
+func (enc *osonEncoder) writeTreeSegmentSize(out *drvCommon.GrowableWriteBuffer, flags drvCommon.UB2, size int) {
 	if flags&osonFlagTreeSegmentSizeUB4Mask != 0 {
-		out.writeUB4(drvCommon.UB4(size))
+		_ = out.WriteUB4(drvCommon.UB4(size))
 		return
 	}
-	out.writeUB2(drvCommon.UB2(size))
+	_ = out.WriteUB2(drvCommon.UB2(size))
 }
 
 // writeDictionary writes one complete dictionary tier.
-func (enc *osonEncoder) writeDictionary(out *osonWriteBuffer, fields []*fieldNameEntry, lengthSize int) {
+func (enc *osonEncoder) writeDictionary(out *drvCommon.GrowableWriteBuffer, fields []*fieldNameEntry, lengthSize int) {
 	for _, field := range fields {
 		enc.writeUint(out, lengthSize, int(field.hash))
 	}
@@ -894,7 +902,7 @@ func (enc *osonEncoder) writeDictionary(out *osonWriteBuffer, fields []*fieldNam
 	}
 	for _, field := range fields {
 		enc.writeUint(out, lengthSize, len(field.raw))
-		out.writeBytes(field.raw)
+		_ = out.WriteBytes(field.raw)
 	}
 }
 
@@ -908,79 +916,31 @@ func (enc *osonEncoder) dictionaryHeapSize(fields []*fieldNameEntry, lengthSize 
 }
 
 // writeUint writes value using one of the OSON unsigned integer size.
-func (enc *osonEncoder) writeUint(out *osonWriteBuffer, size, value int) {
+func (enc *osonEncoder) writeUint(out *drvCommon.GrowableWriteBuffer, size, value int) {
 	switch size {
 	case osonUB1Size:
-		out.writeUB1(drvCommon.UB1(value))
+		_ = out.WriteUB1(drvCommon.UB1(value))
 	case osonUB2Size:
-		out.writeUB2(drvCommon.UB2(value))
+		_ = out.WriteUB2(drvCommon.UB2(value))
 	default:
-		out.writeUB4(drvCommon.UB4(value))
+		_ = out.WriteUB4(drvCommon.UB4(value))
 	}
-}
-
-// osonWriteBuffer accumulates encoder output and supports patching reserved
-// integer slots after their values become known.
-type osonWriteBuffer struct {
-	// data holds the encoded bytes accumulated so far.
-	data drvCommon.B1Array
-}
-
-// writeUB1 appends one unsigned byte.
-func (b *osonWriteBuffer) writeUB1(value drvCommon.UB1) {
-	b.data = append(b.data, byte(value))
-}
-
-// writeUB2 appends one big-endian unsigned 2-byte integer.
-func (b *osonWriteBuffer) writeUB2(value drvCommon.UB2) {
-	raw := make([]byte, osonUB2Size)
-	binary.BigEndian.PutUint16(raw, uint16(value))
-	b.data = append(b.data, raw...)
-}
-
-// writeUB4 appends one big-endian unsigned 4-byte integer.
-func (b *osonWriteBuffer) writeUB4(value drvCommon.UB4) {
-	raw := make([]byte, osonUB4Size)
-	binary.BigEndian.PutUint32(raw, uint32(value))
-	b.data = append(b.data, raw...)
-}
-
-// writeBytes appends raw bytes without adding a length prefix.
-func (b *osonWriteBuffer) writeBytes(value drvCommon.B1Array) {
-	b.data = append(b.data, value...)
-}
-
-// position returns the current tree-relative write position.
-func (b *osonWriteBuffer) position() int {
-	return len(b.data)
-}
-
-// reserve appends length zero bytes and returns the start offset to patch later.
-//
-// Containers use this for field-id and child-offset tables. Those table bytes
-// must physically appear before the children, but their values are only known
-// during recursive child emission.
-func (b *osonWriteBuffer) reserve(length int) int {
-	start := len(b.data)
-	b.data = append(b.data, make(drvCommon.B1Array, length)...)
-	return start
 }
 
 // writeContainerCount appends a container child/member count.
-func (b *osonWriteBuffer) writeContainerCount(count int) {
+func writeContainerCount(b *drvCommon.GrowableWriteBuffer, count int) {
 	switch {
 	case count > math.MaxUint16:
-		b.writeUB4(drvCommon.UB4(count))
+		b.WriteUB4(drvCommon.UB4(count))
 	case count > math.MaxUint8:
-		b.writeUB2(drvCommon.UB2(count))
+		b.WriteUB2(drvCommon.UB2(count))
 	default:
-		b.writeUB1(drvCommon.UB1(count))
+		b.WriteUB1(drvCommon.UB1(count))
 	}
 }
 
-// patchUint overwrites a previously reserved unsigned integer slot.
-// Callers supply a nonnegative offset and value, and a UB1, UB2, or UB4 width.
-func (b *osonWriteBuffer) patchUint(offset, width, value int) error {
+// patchUint overwrites a reserved unsigned integer slot.
+func patchUint(b *drvCommon.GrowableWriteBuffer, offset, width, value int) error {
 	var maxValue uint64
 	switch width {
 	case osonUB1Size:
@@ -991,29 +951,28 @@ func (b *osonWriteBuffer) patchUint(offset, width, value int) error {
 		maxValue = math.MaxUint32
 	}
 
-	if uint64(value) > maxValue {
-		common.Odl.Debug("osonWriteBuffer.patchUint: failed", "reason", "value overflows slot", "value", value, "width", width)
-		return common.NewOracleError(oracleErrors.InternalError, nil)
-	}
-	if offset > len(b.data)-width {
-		common.Odl.Debug("osonWriteBuffer.patchUint: failed", "reason", "slot outside buffer", "offset", offset, "width", width, "bufferLength", len(b.data))
+	if offset < 0 || uint64(value) > maxValue || width > b.Size() || offset > b.Size()-width {
+		common.Odl.Debug("patchUint: failed", "reason", "invalid patch range or value", "offset", offset, "value", value, "width", width, "bufferLength", b.Size())
 		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
 
+	b.Set()
+	if err := b.Seek(offset - b.Position()); err != nil {
+		b.Rewind()
+		return err
+	}
+	var err error
 	switch width {
 	case osonUB1Size:
-		b.data[offset] = byte(drvCommon.UB1(value))
+		err = b.WriteUB1(drvCommon.UB1(value))
 	case osonUB2Size:
-		binary.BigEndian.PutUint16(b.data[offset:], uint16(value))
+		err = b.WriteUB2(drvCommon.UB2(value))
 	case osonUB4Size:
-		binary.BigEndian.PutUint32(b.data[offset:], uint32(value))
+		err = b.WriteUB4(drvCommon.UB4(value))
+	default:
+		b.Rewind()
+		return common.NewOracleError(oracleErrors.InternalError, nil)
 	}
-	return nil
-}
-
-// bytes returns a defensive copy of the bytes written so far.
-func (b *osonWriteBuffer) bytes() drvCommon.B1Array {
-	out := make(drvCommon.B1Array, len(b.data))
-	copy(out, b.data)
-	return out
+	b.Rewind()
+	return err
 }

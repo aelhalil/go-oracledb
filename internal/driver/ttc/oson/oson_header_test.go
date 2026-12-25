@@ -40,6 +40,7 @@ package oson
 
 import (
 	"encoding/binary"
+	"errors"
 	"math"
 	"strconv"
 	"testing"
@@ -124,6 +125,22 @@ func TestHeaderRejectsInvalidUpdateMetadata(t *testing.T) {
 	}
 }
 
+// TestHeaderWrapsTruncatedUpdateHeader verifies buffer failures retain their cause under an OSON internal error.
+func TestHeaderWrapsTruncatedUpdateHeader(t *testing.T) {
+	valid, err := newOsonHeader(newOsonBuffer(sampleUpdatedTinyScalar.oson))
+	if err != nil {
+		t.Fatalf("newOsonHeader(valid update) error = %v", err)
+	}
+	updateStart := valid.treeSegmentOffset() + int(valid.treeSegmentByteLength)
+	doc := sampleUpdatedTinyScalar.cloneOSON()[:updateStart+1]
+	_, err = newOsonHeader(newOsonBuffer(doc))
+	assertOracleErrorCode(t, err, oracleErrors.InternalError)
+	var cause oracleErrors.SQLError
+	if !errors.As(errors.Unwrap(err), &cause) || cause.ErrorCode() != string(oracleErrors.InvalidBufferOperation) {
+		t.Fatalf("error cause = %v, want %s", errors.Unwrap(err), oracleErrors.InvalidBufferOperation)
+	}
+}
+
 // TestHeaderRejectsUpdateCaps verifies the header enforces the partial-update
 // caps: at most 1024 overflow-address map entries and an 8192-byte map segment,
 // for both mapping widths.
@@ -154,9 +171,10 @@ func TestHeaderRejectsUpdateCaps(t *testing.T) {
 			} {
 				t.Run(limit.name, func(t *testing.T) {
 					doc := test.sample.cloneOSON()
-					patch := &osonWriteBuffer{data: doc}
-					if err := patch.patchUint(limit.offset, limit.width, limit.value); err != nil {
-						t.Fatalf("patchUint(%s) error = %v", limit.name, err)
+					if limit.width == osonUB2Size {
+						binary.BigEndian.PutUint16(doc[limit.offset:], uint16(limit.value))
+					} else {
+						binary.BigEndian.PutUint32(doc[limit.offset:], uint32(limit.value))
 					}
 					_, err := Parse(doc)
 					if err == nil {
